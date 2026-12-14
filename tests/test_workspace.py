@@ -51,7 +51,7 @@ def screen_from_output(output):
 
 
 class Terminal:
-    def __init__(self, root, startup="", launcher=LAUNCHER):
+    def __init__(self, root, startup="", launcher=LAUNCHER, environment=None):
         self.output = bytearray()
         home = root / "home"
         home.mkdir()
@@ -76,6 +76,7 @@ class Terminal:
                 "YHWH_CONFIG_HOME": str(home / ".config/yhwh"),
                 "YHWH_SYSTEM_CONFIG": str(root / "system"),
                 "YHWH_USER_PREFIX": str(home / ".yhwh"),
+                **(environment or {}),
             })
 
     def send(self, data):
@@ -144,6 +145,44 @@ class WorkspaceKeys(unittest.TestCase):
         self.addCleanup(terminal.close)
         terminal.wait_for(lambda rows: shows(rows, "alpha-note.md") and "logos" in rows[-1])
         return terminal
+
+    def test_plain_source_and_default_application_in_both_layouts(self):
+        for launcher in (LAUNCHER, SHADDAI):
+            with self.subTest(launcher=launcher.name), TemporaryDirectory() as directory:
+                root = Path(directory)
+                opener = root / "xdg-open"
+                receipt = root / "opened"
+                opener.write_text('#!/bin/sh\nprintf "%s" "$1" > "$YHWH_TEST_OPENED"\n')
+                opener.chmod(0o755)
+                terminal = Terminal(root, "yhwh_editor_mode=plain\n", launcher, {
+                    "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                    "YHWH_TEST_OPENED": str(receipt),
+                })
+                try:
+                    terminal.wait_for(lambda rows: shows(rows, "alpha-note.md"))
+                    source = terminal.workspace / "Makefile"
+                    encoding, bom = ("utf-16le", b"\xff\xfe") if launcher == LAUNCHER else (
+                        "utf-32be", b"\0\0\xfe\xff")
+                    source.write_bytes(bom + "rule: first\n".encode(encoding))
+                    image = terminal.workspace / "binary file.sh"
+                    image.write_bytes(b"\x89PNG\r\n\x1a\n\0")
+                    terminal.send(b"\x0f")
+                    terminal.wait_for(lambda rows: shows(rows, "Open file"))
+                    terminal.send(b"Makefile\r")
+                    terminal.wait_for(lambda rows: shows(rows, "rule: first") and shows(rows, "Ln 1, Col 1"))
+                    terminal.send(b"first-\x13")
+                    terminal.wait_for(lambda rows: shows(rows, "Saved Makefile"))
+                    self.assertEqual(source.read_bytes(), bom + "first-rule: first\n".encode(encoding))
+                    terminal.send(b"\x0f")
+                    terminal.wait_for(lambda rows: shows(rows, "Open file"))
+                    terminal.send(b"binary file.sh\r")
+                    end = time.monotonic() + 5
+                    while time.monotonic() < end and not (receipt.exists() and receipt.stat().st_size):
+                        time.sleep(0.02)
+                    self.assertEqual(receipt.read_text(), str(image))
+                    terminal.finish()
+                finally:
+                    terminal.close()
 
     def test_new_tab_shell_completes_and_pages_then_focusses_files(self):
         for launcher in (LAUNCHER, SHADDAI):

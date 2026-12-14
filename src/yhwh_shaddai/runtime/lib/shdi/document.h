@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 
 typedef enum { SOURCE, LIVE_PREVIEW, READING } DocumentView;
+typedef enum { UTF8, UTF8_BOM, UTF16_LE, UTF16_BE, UTF32_LE, UTF32_BE } DocumentEncoding;
 
 typedef struct {
     char *path, *text, *undo_text;
@@ -15,6 +16,8 @@ typedef struct {
     struct stat version;
     bool exists, modified, undo_modified, redo_available;
     DocumentView view;
+    DocumentEncoding encoding;
+    size_t bom_length;
 } Document;
 
 bool document_open(Document *, const char *, bool create);

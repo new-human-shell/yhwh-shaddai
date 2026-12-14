@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <iconv.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,98 @@
 #include <wchar.h>
 
 #define DOCUMENT_LIMIT (8u * 1024 * 1024)
+
+static char *transcode(const char *text, size_t length, const char *from,
+                       const char *to, size_t *converted)
+{
+    iconv_t codec = iconv_open(to, from);
+    if (codec == (iconv_t)-1) return NULL;
+    size_t room = length * 4 + 1;
+    char *result = malloc(room), *output = result;
+    if (!result) {
+        iconv_close(codec);
+        return NULL;
+    }
+    char *input = (char *)text;
+    size_t status = iconv(codec, &input, &length, &output, &room);
+    int error = errno;
+    iconv_close(codec);
+    if (status == (size_t)-1) {
+        free(result);
+        errno = error;
+        return NULL;
+    }
+    *output = '\0';
+    *converted = (size_t)(output - result);
+    return result;
+}
+
+static const struct {
+    const char *charset;
+    const char *bom;
+    size_t length;
+} formats[] = {
+    [UTF8] = {"UTF-8", "", 0},
+    [UTF8_BOM] = {"UTF-8", "\xef\xbb\xbf", 3},
+    [UTF16_LE] = {"UTF-16LE", "\xff\xfe", 2},
+    [UTF16_BE] = {"UTF-16BE", "\xfe\xff", 2},
+    [UTF32_LE] = {"UTF-32LE", "\xff\xfe\0\0", 4},
+    [UTF32_BE] = {"UTF-32BE", "\0\0\xfe\xff", 4},
+};
+
+static void detect_encoding(Document *document)
+{
+    // Check the longest byte-order marks first because UTF-16LE and UTF-32LE overlap.
+    for (DocumentEncoding encoding = UTF32_BE; encoding > UTF8; --encoding) {
+        size_t length = formats[encoding].length;
+        if (document->length >= length && !memcmp(document->text, formats[encoding].bom, length)) {
+            document->encoding = encoding;
+            document->bom_length = length;
+            return;
+        }
+    }
+    size_t pairs = document->length / 2;
+    if (pairs > 100) pairs = 100;
+    size_t even_zeros = 0, odd_zeros = 0;
+    for (size_t pair = 0; pair < pairs; ++pair) {
+        even_zeros += document->text[2 * pair] == '\0';
+        odd_zeros += document->text[2 * pair + 1] == '\0';
+    }
+    if (pairs < 2) return;
+    if (!even_zeros && odd_zeros * 5 >= pairs * 4) document->encoding = UTF16_LE;
+    if (!odd_zeros && even_zeros * 5 >= pairs * 4) document->encoding = UTF16_BE;
+}
+
+static bool decode(Document *document)
+{
+    char *text = document->text;
+    size_t length = document->length;
+    detect_encoding(document);
+    size_t bom = document->bom_length;
+    const char *from = formats[document->encoding].charset;
+    char *decoded = transcode(text + bom, length - bom, from, "UTF-8", &length);
+    if (!decoded) {
+        if (errno == EINVAL) errno = EILSEQ;
+        return false;
+    }
+    bool binary = length >= 5 && !memcmp(decoded, "%PDF-", 5);
+    for (size_t i = 0; !binary && i < length; ++i) {
+        unsigned char c = (unsigned char)decoded[i];
+        unsigned char next = (unsigned char)decoded[i + 1];
+        binary = (c < 32 && (c < 9 || c == 11 || c > 13)) || c == 127 ||
+                 (c == 0xc2 && next >= 0x80 && next <= 0x9f);
+    }
+    if (binary) {
+        free(decoded);
+        errno = EILSEQ;
+        return false;
+    }
+    free(text);
+    document->text = decoded;
+    document->length = length;
+    document->capacity = length + 1;
+    return true;
+}
 
 void document_close(Document *document)
 {
@@ -59,11 +152,8 @@ bool document_open(Document *document, const char *path, bool create)
     next.length = fread(next.text, 1, next.capacity - 1, file);
     if (ferror(file))
         goto fail;
-    if (memchr(next.text, 0, next.length)) {
-        errno = EILSEQ;
+    if (!decode(&next))
         goto fail;
-    }
-    next.text[next.length] = '\0';
     next.exists = true;
     fclose(file);
     document_close(document);
@@ -84,6 +174,33 @@ static bool unchanged(const struct stat *a, const struct stat *b)
 {
     return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_size == b->st_size &&
            a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
+}
+
+static bool write_bytes(int fd, const char *bytes, size_t length)
+{
+    for (size_t written = 0; written < length;) {
+        ssize_t n = write(fd, bytes + written, length - written);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        written += (size_t)n;
+    }
+    return true;
+}
+
+static bool write_text(int fd, const Document *document)
+{
+    DocumentEncoding encoding = document->encoding;
+    if (!write_bytes(fd, formats[encoding].bom, document->bom_length)) return false;
+    if (encoding == UTF8 || encoding == UTF8_BOM)
+        return write_bytes(fd, document->text, document->length);
+    size_t length;
+    char *body = transcode(document->text, document->length, "UTF-8", formats[encoding].charset, &length);
+    if (!body) return false;
+    bool okay = write_bytes(fd, body, length);
+    int error = errno;
+    free(body);
+    errno = error;
+    return okay;
 }
 
 bool document_save(Document *document, const char *path, bool force)
@@ -126,16 +243,7 @@ bool document_save(Document *document, const char *path, bool force)
     if (okay) {
         if (exists && fchmod(fd, current.st_mode & 0777) < 0)
             okay = false;
-        for (size_t written = 0; okay && written < document->length;) {
-            ssize_t n = write(fd, document->text + written, document->length - written);
-            if (n < 0 && errno == EINTR)
-                continue;
-            if (n <= 0)
-                okay = false;
-            else
-                written += (size_t)n;
-        }
-        if (okay && (fsync(fd) || fstat(fd, &version)))
+        if (okay && (!write_text(fd, document) || fsync(fd) || fstat(fd, &version)))
             okay = false;
         error = errno;
         if (close(fd) && okay) {

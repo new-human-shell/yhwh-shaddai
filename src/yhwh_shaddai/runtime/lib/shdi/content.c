@@ -1342,7 +1342,7 @@ static bool viewer_active(enum shdi_content_view view)
     return view == SHDI_CONTENT_IMAGE || view == SHDI_CONTENT_PDF;
 }
 
-static bool spawn_opener(const char *target)
+bool shdi_content_open_external(const char *target)
 {
     if (!target || (*target != '/' && strncmp(target, "https://", 8) && strncmp(target, "http://", 7)))
         return false;
@@ -1379,7 +1379,7 @@ static bool open_letter_link(struct shdi_content *content)
     while (length && strchr(".,;", link[length - 1]))
         --length;
     char *url = strndup(link, length);
-    bool opened = url && spawn_opener(url);
+    bool opened = url && shdi_content_open_external(url);
     free(url);
     return opened;
 }
@@ -1406,7 +1406,7 @@ static bool play_track(struct shdi_content *content, int index, bool view)
         return false;
     const struct track *track = content->tracks + index;
     if (view && !track->video)
-        return spawn_opener(track->path);
+        return shdi_content_open_external(track->path);
     if (!view)
         return start_player(content, track->path, index, track->start, false);
     if (!play_video(content, track->path, index, track->start))
@@ -1603,7 +1603,7 @@ static bool video_action(struct shdi_content *content, const char *action)
             return start_player(content, content->video_path, content->video_track, content->video_start, true);
         pause_player(player, !player->paused);
     } else if (!strcmp(action, "video-system-open")) {
-        if (spawn_opener(content->video_path)) {
+        if (shdi_content_open_external(content->video_path)) {
             pause_player(player, true);
             return true;
         }
@@ -2618,7 +2618,7 @@ static bool viewer_action(struct shdi_content *content, const char *action)
         return true;
     }
     if (!strcmp(action, "viewer-system-open") || !strcmp(action, "o"))
-        return spawn_opener(viewer->path);
+        return shdi_content_open_external(viewer->path);
     if (content->view == SHDI_CONTENT_PDF && viewer->query &&
         (!strcmp(action, "pdf-next-match") || !strcmp(action, "n")))
         return search_page(content, 1);

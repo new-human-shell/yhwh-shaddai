@@ -67,7 +67,7 @@ const Action commands[] = {
     {"merch", "YHWH merch!"}, {"seed-funding", "Seed funding"},
     {"toggle-screen-recording", "Start or stop workspace recording"},
     {"places", "Places"}, {"logos", "logos"}, {"shortcut-guide", "Keyboard shortcuts"},
-    {"help", "Help"}, {"llm-man", "Man /dev/llm"}, {"video-help", "Video guide"}, {"play-files", "Play media files"},
+    {"help", "Help"}, {"llm-man", "Man /dev/llm"}, {"video-help", "Video guide"}, {"play-files", "Play media files"}, {"preview-media", "Preview selected media"},
     {"run-command", "Run a command in the focused pane"}, {"close-program", "Close the pane program"},
     {"about", "About YHWH"}, {"quit", "Quit"},
 };
@@ -587,6 +587,8 @@ static void message(App *app, const char *title, const char *text)
     snprintf(app->payload, sizeof app->payload, "%.*s", (int)sizeof app->payload - 1, text);
 }
 
+static bool markdown(const char *path);
+
 static void open_path(App *app, const char *path, bool create, bool force)
 {
     Tab *tab = active(app);
@@ -596,36 +598,28 @@ static void open_path(App *app, const char *path, bool create, bool force)
         focus(app, FILES);
         return;
     }
-    enum shdi_content_view media = media_file(path);
-    if (media != SHDI_CONTENT_NONE) {
-        if (shdi_content_open(tab->content, media, path)) {
-            tab->workspace_preview = false;
-            free(tab->preview_image);
-            tab->preview_image = NULL;
-            strings_clear(&tab->playlist);
-            tab->songs = false;
-            if (media == SHDI_CONTENT_VIDEO) {
-                shdi_content_action(app->player, "pause-mode-song");
-                hide_terminal(app);
-            }
-            focus(app, DOCUMENT);
-        } else app_notice(app, "%s", shdi_content_status(tab->content));
-        return;
-    }
     if (equal(tab->document.path, path) && !force) {
         tab->songs = false;
         shdi_content_open(tab->content, SHDI_CONTENT_NONE, NULL);
         focus(app, DOCUMENT);
         return;
     }
+    Document next = {0};
+    if (!document_open(&next, path, create)) {
+        if (!create && (errno == EILSEQ || errno == EFBIG)) {
+            if (!app->snapshot && !shdi_content_open_external(path))
+                app_notice(app, "Could not open %s in its associated app", path_leaf(path));
+        } else app_notice(app, "%s: %s", path_leaf(path), strerror(errno));
+        return;
+    }
     if (tab->document.modified && !force) {
+        document_close(&next);
         confirm(app, "Discard unsaved edits?", create ? "force-new" : "force-open", path);
         return;
     }
-    if (!document_open(&tab->document, path, create)) {
-        app_notice(app, "%s: %s", path_leaf(path), strerror(errno));
-        return;
-    }
+    if (!markdown(path)) next.view = SOURCE;
+    document_close(&tab->document);
+    tab->document = next;
     stop_file_preview(app, tab);
     tab->songs = false;
     tab->selection_active = false;
@@ -1376,6 +1370,22 @@ static bool run_action(App *app, const char *id)
         confirm(app, "Move selected files to Trash?", "force-trash", NULL);
     else if (equal(id, "save")) save_document(app, NULL, false);
     else if (equal(id, "save-as") && tab->document.path) prompt(app, "Save as…", id, tab->document.path);
+    else if (equal(id, "preview-media") && entry && !entry->directory) {
+        enum shdi_content_view media = media_file(entry->path);
+        if (media == SHDI_CONTENT_NONE) app_notice(app, "No media preview for %s", entry->name);
+        else {
+            stop_file_preview(app, tab);
+            if (shdi_content_open(tab->content, media, entry->path)) {
+                strings_clear(&tab->playlist);
+                tab->songs = false;
+                if (media == SHDI_CONTENT_VIDEO) {
+                    shdi_content_action(app->player, "pause-mode-song");
+                    hide_terminal(app);
+                }
+                focus(app, DOCUMENT);
+            } else app_notice(app, "%s", shdi_content_status(tab->content));
+        }
+    }
     else if (equal(id, "reload-file") && tab->document.path) open_path(app, tab->document.path, false, !tab->document.modified);
     else if (equal(id, "markdown-source")) document_view(tab, tab->document.view == SOURCE ? LIVE_PREVIEW : SOURCE);
     else if (equal(id, "view-mode")) document_view(tab, (DocumentView)((tab->document.view + 1) % 3));

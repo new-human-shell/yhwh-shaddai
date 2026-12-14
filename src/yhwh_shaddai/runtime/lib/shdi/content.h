@@ -31,6 +31,7 @@ typedef void (*shdi_content_text)(void *, int row, int col, const char *,
 struct shdi_content *shdi_content_new(const char *root);
 void shdi_content_free(struct shdi_content *);
 void shdi_content_music_only(struct shdi_content *);
+bool shdi_content_open_external(const char *target);
 bool shdi_content_open(struct shdi_content *, enum shdi_content_view, const char *path);
 enum shdi_content_view shdi_content_active_view(const struct shdi_content *);
 bool shdi_content_action(struct shdi_content *, const char *action);
