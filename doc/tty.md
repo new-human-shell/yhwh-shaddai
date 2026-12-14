@@ -120,8 +120,9 @@ find . -name '*.mp4' -print0 | xargs -0 -r yhwh shaddai play --
 ```
 
 In a Shaddai shell, another `yhwh shaddai play` command appends files while the
-player is open. Video uses `mpv` and `ffmpeg`. Linux consoles use DRM pixels when available
-with terminal colors as a fallback.
+player is open. Video uses `mpv` and `ffmpeg`. Images and video use bitmap
+graphics on Linux consoles with DRM/KMS and in Kitty-capable terminals such as
+Ghostty. Other terminals display media in colored cells.
 
 Press Space to pause, `n` or `p` to change files, and `q` or Esc to close the
 player. Left and Right seek by 5 seconds. Add Shift for 3 seconds, Alt for 10
@@ -143,11 +144,16 @@ startup file. The default is 200. Terminal emulators control their own
 pointer speed.
 
 Both native clients select DRM/KMS for an active numbered Linux console when
-the device and FreeType renderer are available. A PTY uses the color cell
-renderer. Use `--text` to force the cell renderer on a console or `--drm` to
-require graphics and report a device error. On NixOS, checkout launches can
-build the renderer through the bundled Nix shell when the system profile
-lacks the FreeType development files.
+the device and FreeType renderer are available. A PTY draws the workspace in
+character cells and uses Kitty graphics for media when the host terminal
+supports it. Use `--text` to force the cell renderer or `--drm` to require
+graphics and report a device error. On NixOS, checkout launches can build the
+renderer through the bundled Nix shell when the system profile lacks the
+FreeType development files.
+
+`shdi terminal -- COMMAND` and `shaddai terminal -- COMMAND` give a program
+the full display and return its exit status. Programs in a graphics-capable
+pane receive its pixel size and can use Kitty's direct RGB or RGBA transfers.
 
 ## Screen recording
 

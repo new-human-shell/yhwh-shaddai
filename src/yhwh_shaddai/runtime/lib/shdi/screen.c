@@ -58,6 +58,161 @@ bool inside(Rect area, int x, int y)
     return x >= area.x && x < area.x + area.w && y >= area.y && y < area.y + area.h;
 }
 
+bool screen_kitty_graphics(void)
+{
+    const char *term = getenv("TERM"), *program = getenv("TERM_PROGRAM");
+    const char *tmux = getenv("TMUX"), *screen = getenv("STY"), *nested = getenv("YHWH_PTY_GRAPHICS");
+    if ((tmux && *tmux) || (screen && *screen) ||
+        (term && (!strncmp(term, "screen", 6) || !strncmp(term, "tmux", 4))))
+        return false;
+    return (term && (!strcmp(term, "xterm-kitty") || !strcmp(term, "xterm-ghostty"))) ||
+        (program && (!strcmp(program, "ghostty") || !strcmp(program, "yhwh-kitty-graphics"))) ||
+        (nested && !strcmp(nested, "rgb"));
+}
+
+uint64_t screen_bitmap_revision(void)
+{
+    static uint64_t revision;
+    return ++revision;
+}
+
+Rect rect_intersection(Rect a, Rect b)
+{
+    int x = a.x > b.x ? a.x : b.x, y = a.y > b.y ? a.y : b.y;
+    int right = a.x + a.w < b.x + b.w ? a.x + a.w : b.x + b.w;
+    int bottom = a.y + a.h < b.y + b.h ? a.y + a.h : b.y + b.h;
+    return (Rect){x, y, right > x ? right - x : 0, bottom > y ? bottom - y : 0};
+}
+
+Rect screen_pixel_rect(const Screen *screen, Rect cells)
+{
+    return (Rect){cells.x * screen->cell_width, cells.y * screen->cell_height,
+                  cells.w * screen->cell_width, cells.h * screen->cell_height};
+}
+
+bool screen_add_bitmap(Screen *screen, Bitmap bitmap)
+{
+    if ((!screen->raster && !screen->kitty) || screen->bitmap_count == SCREEN_BITMAPS)
+        return false;
+    Rect bounds = screen_pixel_rect(screen, (Rect){0, 0, screen->cols, screen->rows});
+    bitmap.clip = rect_intersection(rect_intersection(bitmap.clip, bitmap.destination), bounds);
+    if (bitmap.clip.w && bitmap.clip.h)
+        screen->bitmaps[screen->bitmap_count++] = bitmap;
+    return true;
+}
+
+bool screen_fit_bitmap(Screen *screen, Rect area, Bitmap bitmap, int zoom, int *pan_x, int *pan_y)
+{
+    if (!screen || (!screen->raster && !screen->kitty) ||
+        area.w <= 0 || area.h <= 0 || !screen->cell_width || !screen->cell_height)
+        return false;
+    Rect clip = screen_pixel_rect(screen, area);
+    int sw = bitmap.rotation % 2 ? bitmap.height : bitmap.width;
+    int sh = bitmap.rotation % 2 ? bitmap.width : bitmap.height;
+    double scale = (double)clip.w / sw, vertical = (double)clip.h / sh;
+    if (vertical < scale) scale = vertical;
+    int width = (int)(sw * scale * zoom / 100 + .5);
+    int height = (int)(sh * scale * zoom / 100 + .5);
+    if (width < 1) width = 1;
+    if (height < 1) height = 1;
+    int dx = 0, dy = 0;
+    if (pan_x && pan_y) {
+        int limit_x = width > clip.w ? (width - clip.w) / (2 * screen->cell_width) : 0;
+        int limit_y = height > clip.h ? (height - clip.h) / (2 * screen->cell_height) : 0;
+        if (*pan_x < -limit_x) *pan_x = -limit_x;
+        if (*pan_x > limit_x) *pan_x = limit_x;
+        if (*pan_y < -limit_y) *pan_y = -limit_y;
+        if (*pan_y > limit_y) *pan_y = limit_y;
+        dx = *pan_x * screen->cell_width;
+        dy = *pan_y * screen->cell_height;
+    }
+    bitmap.clip = clip;
+    bitmap.destination = (Rect){clip.x + (clip.w - width) / 2 - dx,
+                                clip.y + (clip.h - height) / 2 - dy, width, height};
+    return screen_add_bitmap(screen, bitmap);
+}
+
+uint32_t bitmap_pixel(const Bitmap *bitmap, int x, int y, uint32_t background)
+{
+    int sw = bitmap->rotation % 2 ? bitmap->height : bitmap->width;
+    int sh = bitmap->rotation % 2 ? bitmap->width : bitmap->height;
+    int u = (x - bitmap->destination.x) * sw / bitmap->destination.w;
+    int v = (y - bitmap->destination.y) * sh / bitmap->destination.h;
+    int sx = u, sy = v;
+    switch (bitmap->rotation) {
+    case 1: sx = v; sy = bitmap->height - 1 - u; break;
+    case 2: sx = bitmap->width - 1 - u; sy = bitmap->height - 1 - v; break;
+    case 3: sx = bitmap->width - 1 - v; sy = u; break;
+    }
+    const unsigned char *p = bitmap->pixels + ((size_t)sy * bitmap->width + sx) * bitmap->channels;
+    if (bitmap->channels == 3 || p[3] == 255)
+        return (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
+    uint32_t color = 0;
+    for (int channel = 0; channel < 3; ++channel) {
+        unsigned underneath = background >> (16 - channel * 8) & 255;
+        color = color << 8 | (p[channel] * p[3] + underneath * (255 - p[3]) + 127) / 255;
+    }
+    return color;
+}
+
+static unsigned bitmap_id(unsigned index)
+{
+    return (unsigned)getpid() * SCREEN_BITMAPS + index + 1;
+}
+
+static void delete_bitmap(unsigned index)
+{
+    printf("\033_Ga=d,d=I,i=%u,q=2;\033\\", bitmap_id(index));
+}
+
+void screen_clear_bitmaps(Screen *screen)
+{
+    while (screen->shown_bitmaps)
+        delete_bitmap(--screen->shown_bitmaps);
+}
+
+static bool same_rect(Rect a, Rect b)
+{
+    return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
+}
+
+static bool same_bitmap(const Bitmap *a, const Bitmap *b)
+{
+    return a->revision == b->revision && a->rotation == b->rotation &&
+        same_rect(a->destination, b->destination) && same_rect(a->clip, b->clip);
+}
+
+static void send_bitmap(const Screen *screen, const Bitmap *bitmap, unsigned index)
+{
+    static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    char chunk[4096];
+    size_t used = 0;
+    Rect clip = bitmap->clip;
+    size_t remaining = (size_t)clip.w * clip.h * 4;
+    printf("\033[%d;%dH\033_Ga=T,f=24,i=%u,p=1,C=1,q=2,s=%d,v=%d,X=%d,Y=%d,m=%d;",
+           clip.y / screen->cell_height + 1, clip.x / screen->cell_width + 1, bitmap_id(index),
+           clip.w, clip.h, clip.x % screen->cell_width, clip.y % screen->cell_height,
+           remaining > sizeof chunk);
+    for (int y = clip.y; y < clip.y + clip.h; ++y) {
+        for (int x = clip.x; x < clip.x + clip.w; ++x) {
+            uint32_t color = bitmap_pixel(bitmap, x, y, screen->cells[0].ink.bg);
+            chunk[used++] = digits[color >> 18];
+            chunk[used++] = digits[color >> 12 & 63];
+            chunk[used++] = digits[color >> 6 & 63];
+            chunk[used++] = digits[color & 63];
+            if (used == sizeof chunk) {
+                fwrite(chunk, 1, used, stdout);
+                remaining -= used;
+                if (remaining)
+                    printf("\033\\\033_Gm=%d;", remaining > sizeof chunk);
+                used = 0;
+            }
+        }
+    }
+    fwrite(chunk, 1, used, stdout);
+    fputs("\033\\", stdout);
+}
+
 bool screen_size(Screen *screen, int cols, int rows)
 {
     if (cols < 1 || rows < 1 || cols > 512 || rows > 256)
@@ -229,6 +384,8 @@ void screen_present(Screen *screen)
     Ink active = {0};
     bool style_set = false, position_set = false;
     int next_x = 0, next_y = 0;
+    bool graphics = screen->kitty && (screen->bitmap_count || screen->shown_bitmaps);
+    if (graphics) fputs("\033[?2026h", stdout);
     fputs("\033[?25l", stdout);
     for (int y = 0; y < screen->rows; y++) {
         for (int x = 0; x < screen->cols; x++) {
@@ -251,8 +408,24 @@ void screen_present(Screen *screen)
             next_y = y;
         }
     }
+    if (screen->kitty) {
+        while (screen->shown_bitmaps > screen->bitmap_count)
+            delete_bitmap(--screen->shown_bitmaps);
+        for (unsigned i = 0; i < screen->bitmap_count; ++i) {
+            const Bitmap *bitmap = &screen->bitmaps[i];
+            if (i < screen->shown_bitmaps) {
+                if (!screen->redraw && same_bitmap(bitmap, &screen->shown[i]))
+                    continue;
+                delete_bitmap(i);
+            }
+            send_bitmap(screen, bitmap, i);
+            screen->shown[i] = *bitmap;
+        }
+        screen->shown_bitmaps = screen->bitmap_count;
+    }
     if (screen->cursor)
         printf("\033[%d;%dH\033[?25h", screen->cursor_y + 1, screen->cursor_x + 1);
+    if (graphics) fputs("\033[?2026l", stdout);
     fflush(stdout);
     memcpy(screen->last, screen->cells, (size_t)screen->rows * screen->cols * sizeof *screen->cells);
     screen->redraw = false;

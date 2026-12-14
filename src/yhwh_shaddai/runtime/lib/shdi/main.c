@@ -280,8 +280,9 @@ static bool open_shell(App *app, Tab *tab, char *const argv[])
     const char *shell = shdi_config_value(&tab->config, "shell");
     shell_navigation(app, tab);
     int scrollback = shdi_config_integer(&tab->config, "terminal_scrollback", app->shaddai ? 5000 : 1024, 100, 100000);
-    ShdiTerminal *terminal = argv ? shdi_terminal_open_program(tab->browser.cwd, argv, rows, cols) :
-        shdi_terminal_open_with_history(tab->browser.cwd, shell, rows, cols, scrollback);
+    TerminalSize size = terminal_size(app, rows, cols);
+    ShdiTerminal *terminal = argv ? shdi_terminal_open_program(tab->browser.cwd, argv, size) :
+        shdi_terminal_open_with_history(tab->browser.cwd, shell, size, scrollback);
     if (!terminal) {
         app_notice(app, "Could not start shell: %s", strerror(errno));
         return false;
@@ -706,7 +707,7 @@ static void open_program(App *app, Pane pane, const char *label, char *const arg
         pane == TERMINAL ? app->shell_rows : app->editor_rows;
     shell_navigation(app, tab);
     ShdiTerminal *program = shdi_terminal_open_program(tab->browser.cwd, argv,
-        area.h > 0 ? area.h : 24, area.w > 0 ? area.w : 80);
+        terminal_size(app, area.h > 0 ? area.h : 24, area.w > 0 ? area.w : 80));
     if (!program) {
         app_notice(app, "Could not run %s: %s", label, strerror(errno));
         return;
@@ -1103,7 +1104,8 @@ static void terminal_start_eternal(App *app)
     char *argv[] = {(char *)(command && *command ? command : equal(agent, "claude") ? "claude" : "codex"), NULL};
     shell_navigation(app, tab);
     tab->eternal = shdi_terminal_open_program(tab->browser.cwd, argv,
-        app->shell_rows.h > 0 ? app->shell_rows.h : 12, app->shell_rows.w > 0 ? app->shell_rows.w : 80);
+        terminal_size(app, app->shell_rows.h > 0 ? app->shell_rows.h : 12,
+                      app->shell_rows.w > 0 ? app->shell_rows.w : 80));
     if (!tab->eternal) app_notice(app, "Could not open /dev/llm: %s", strerror(errno));
 }
 
@@ -2447,6 +2449,10 @@ static void keyboard(App *app, const Input *input)
 {
     Tab *tab = active(app);
     app->dirty = true;
+    if (app->terminal_only) {
+        shell_input(tab->programs[DOCUMENT], input);
+        return;
+    }
     if (equal(input->name, "paste-start") || equal(input->name, "paste-end")) {
         app->pasting = equal(input->name, "paste-start");
         if (app->overlay == CLOSED) {
@@ -2733,6 +2739,11 @@ static void file_click(App *app, size_t index, const Input *input)
 
 static void mouse(App *app, const Input *input)
 {
+    if (app->terminal_only) {
+        shell_mouse(app, input);
+        app->dirty = true;
+        return;
+    }
     Tab *tab = active(app);
     int x = input->x, y = input->y;
     const Hit *hit = hit_at(app, x, y);
@@ -2873,10 +2884,17 @@ static bool set_screen_size(App *app, ShdiRaster *raster)
 {
     struct winsize size = {0};
     int cols = 100, rows = 30;
-    if (raster) shdi_raster_size(raster, &cols, &rows);
+    if (raster) {
+        shdi_raster_size(raster, &cols, &rows);
+        shdi_raster_cell_size(raster, &app->view.cell_width, &app->view.cell_height);
+    }
     else if (!ioctl(STDIN_FILENO, TIOCGWINSZ, &size) && size.ws_col && size.ws_row) {
         cols = size.ws_col;
         rows = size.ws_row;
+    }
+    if (!raster) {
+        app->view.cell_width = size.ws_xpixel >= cols ? size.ws_xpixel / cols : 9;
+        app->view.cell_height = size.ws_ypixel >= rows ? size.ws_ypixel / rows : 18;
     }
     return screen_size(&app->view, bounded(cols, 1, 512), bounded(rows, 1, 256));
 }
@@ -2938,7 +2956,7 @@ static void autosave_document(App *app, Tab *tab, int64_t now)
 
 static void realtime(App *app, ShdiRaster **display, int vt, const char *term)
 {
-    enum { HOST, RASTER, JOB, GPM, RECORD, LISTEN, PEER, TERMINALS };
+    enum { HOST, RASTER, JOB, GPM, RECORD, LISTEN, PEER, MEDIA, TERMINALS };
     ShdiRaster *raster = *display;
     char pending[16384];
     size_t count = 0;
@@ -2989,6 +3007,7 @@ static void realtime(App *app, ShdiRaster **display, int vt, const char *term)
             [RECORD] = { .fd = app->recorder ? shdi_record_fd(app->recorder) : -1, .events = POLLOUT },
             [LISTEN] = { .fd = app->navigation.peer < 0 ? app->navigation.server : -1, .events = POLLIN },
             [PEER] = { .fd = app->navigation.peer, .events = POLLIN },
+            [MEDIA] = { .fd = shdi_content_frame_fd(active_content(app)), .events = POLLIN },
         };
         ShdiTerminal *terminals[TAB_LIMIT * (SHELL_LIMIT + 4)];
         size_t total = TERMINALS;
@@ -3089,6 +3108,14 @@ static void realtime(App *app, ShdiRaster **display, int vt, const char *term)
         service_job(app);
         if (shdi_content_tick(app->player)) app->dirty = true;
         Tab *tab = active(app);
+        if (app->terminal_only) {
+            int status = shdi_terminal_status(tab->programs[DOCUMENT]);
+            if (status >= 0) {
+                app->program_status = status;
+                break;
+            }
+            continue;
+        }
         bool playing = shdi_content_playing(tab->content);
         if (shdi_content_tick(tab->content)) {
             app->dirty = true;
@@ -3152,12 +3179,13 @@ static void usage(FILE *file, const char *name)
     fprintf(file, "Usage: %s [--text | --drm] [PATH]\n"
           "       %s --snapshot WIDTHxHEIGHT [--ppm FILE] [PATH]\n"
           "       %s play -- FILE ...\n"
+          "       %s terminal -- COMMAND ...\n"
           "       %s console -- COMMAND ...\n\n"
           "F1 opens Help. F10 quits.\n"
           "--rc FILE selects a shared Bash startup file.\n"
           "--prefix DIR selects the user prefix. --launcher opens the configured default directory.\n"
           "--font FILE and --font-size PIXELS select the pixel renderer font.\n"
-          "--doctor checks workspace startup without opening a terminal.\n", name, name, name, name);
+          "--doctor checks workspace startup without opening a terminal.\n", name, name, name, name, name);
 }
 
 static char *launch_path(const char *name)
@@ -3213,6 +3241,11 @@ int main(int argc, char **argv)
     int first = argc > 1 && !strncmp(argv[1], "--client=", 9) ? 2 : 1;
     if (first + 2 < argc && equal(argv[first], "console") && equal(argv[first + 1], "--"))
         return launch_console(name, argv + first + 2) ? 0 : 1;
+    char **command = NULL;
+    if (first + 2 < argc && equal(argv[first], "terminal") && equal(argv[first + 1], "--")) {
+        command = argv + first + 2;
+        first = argc;
+    }
     const char *font = NULL, *ppm = NULL;
     bool drm = false, text = false, smooth = false, launcher = false, doctor = false, literal = false, custom = false;
     bool play = first < argc && equal(argv[first], "play");
@@ -3221,6 +3254,7 @@ int main(int argc, char **argv)
     Strings paths = {0};
     App app = { .edition = 2, .running = true, .dirty = true, .drag_tab = -1, .drag_target = -1,
                 .shaddai = shaddai, .job_fd = -1, .job_directory_fd = -1,
+                .terminal_only = command != NULL, .program_status = 1,
                 .navigation = {.server = -1, .peer = -1} };
     int status = 1;
     ShdiRaster *raster = NULL;
@@ -3240,7 +3274,7 @@ int main(int argc, char **argv)
             goto done;
         }
         if (equal(argv[i], "--version")) {
-            printf("%s 0.1.0\n", name);
+            printf("%s 0.2.0\n", name);
             status = 0;
             goto done;
         }
@@ -3354,11 +3388,18 @@ int main(int argc, char **argv)
     if (ppm) raster = shdi_raster_snapshot(font, pixels, cols, rows);
     else if (drm || (vt && !text)) raster = shdi_raster_drm(card, font, pixels);
     app.view.raster = raster != NULL;
+    app.view.kitty = !raster && !app.snapshot && !vt && !text && screen_kitty_graphics();
+    if (command && !app.view.raster && !app.view.kitty) {
+        status = 125;
+        goto done;
+    }
     if (raster && !shaddai && !shdi_config_value(config, "sidebar_width")) active(&app)->files_width = 26;
     if ((ppm || drm) && !raster) {
         fprintf(stderr, "%s: pixel display unavailable: %s\n", name, strerror(errno));
         goto done;
     }
+    if (app.snapshot && raster)
+        shdi_raster_cell_size(raster, &app.view.cell_width, &app.view.cell_height);
     if (app.snapshot ? !screen_size(&app.view, cols, rows) : !set_screen_size(&app, raster)) goto done;
     if (play && !open_playlist(&app, &paths, false)) {
         fprintf(stderr, "%s: %s\n", name, app.notice);
@@ -3391,15 +3432,25 @@ int main(int argc, char **argv)
         perror(name);
         goto done;
     }
-    if (active(&app)->terminal) open_shell(&app, active(&app), NULL);
+    if (command) {
+        active(&app)->focus = DOCUMENT;
+        shell_navigation(&app, active(&app));
+        active(&app)->programs[DOCUMENT] = shdi_terminal_open_program(active(&app)->browser.cwd,
+            command, terminal_size(&app, app.view.rows, app.view.cols));
+        if (!active(&app)->programs[DOCUMENT]) {
+            perror(name);
+            goto done;
+        }
+    } else if (active(&app)->terminal) open_shell(&app, active(&app), NULL);
     realtime(&app, &raster, vt, term);
-    status = exit_signal ? 128 + exit_signal : 0;
+    status = exit_signal ? 128 + exit_signal : command ? app.program_status : 0;
     goto done;
 
 invalid:
     usage(stderr, name);
     status = 2;
 done:
+    screen_clear_bitmaps(&app.view);
     shdi_raster_close(raster);
     terminal_restore();
     app_close(&app);

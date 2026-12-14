@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 RUNTIME = Path(__file__).resolve().parent / "runtime"
 
 
@@ -80,6 +80,7 @@ def run(client: str, args: list[str] | None = None) -> int:
               f"Usage: {name} [--text | --drm] [PATH]\n"
               f"       {name} --snapshot WIDTHxHEIGHT [--ppm FILE] [PATH]\n"
               f"       {name} play -- FILE ...\n"
+              f"       {name} terminal -- COMMAND ...\n"
               f"       {name} console -- COMMAND ...\n\n"
               "F1 opens Help. F10 quits.\n"
               "--rc FILE selects a shared Bash startup file.\n"

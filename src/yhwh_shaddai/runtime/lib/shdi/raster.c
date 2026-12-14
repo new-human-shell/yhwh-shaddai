@@ -61,6 +61,7 @@ struct ShdiRaster {
     int width, height, padding_x, padding_y;
     int cell_width, cell_height, ascent;
     int cols, rows, cursor_x, cursor_y;
+    Rect bitmap_damage;
     bool cursor, redraw, shaddai, auto_font, navigation_grid;
 #ifdef USE_KMS
     struct scanout *scanout;
@@ -486,6 +487,12 @@ void shdi_raster_size(const ShdiRaster *raster, int *cols, int *rows)
     *rows = raster->rows;
 }
 
+void shdi_raster_cell_size(const ShdiRaster *raster, int *width, int *height)
+{
+    *width = raster->cell_width;
+    *height = raster->cell_height;
+}
+
 int shdi_raster_event_fd(const ShdiRaster *raster)
 {
 #ifdef USE_KMS
@@ -897,6 +904,47 @@ bool shdi_raster_pointer_clear(ShdiRaster *raster)
     return shdi_raster_pointer_present(raster);
 }
 
+static Rect bitmap_damage(const Screen *screen)
+{
+    int left = screen->cols, top = screen->rows, right = 0, bottom = 0;
+    for (unsigned i = 0; i < screen->bitmap_count; ++i) {
+        Rect clip = screen->bitmaps[i].clip;
+        int x = clip.x / screen->cell_width, y = clip.y / screen->cell_height;
+        int end_x = (clip.x + clip.w + screen->cell_width - 1) / screen->cell_width;
+        int end_y = (clip.y + clip.h + screen->cell_height - 1) / screen->cell_height;
+        if (x < left) left = x;
+        if (y < top) top = y;
+        if (end_x > right) right = end_x;
+        if (end_y > bottom) bottom = end_y;
+    }
+    return right > left && bottom > top ? (Rect){left, top, right - left, bottom - top} : (Rect){0};
+}
+
+static Rect raster_rect(const ShdiRaster *raster, const Screen *screen, Rect rect)
+{
+    int x = rect.x * raster->cell_width / screen->cell_width;
+    int y = rect.y * raster->cell_height / screen->cell_height;
+    int right = (rect.x + rect.w) * raster->cell_width / screen->cell_width;
+    int bottom = (rect.y + rect.h) * raster->cell_height / screen->cell_height;
+    return (Rect){x, y, right - x, bottom - y};
+}
+
+static void paint_bitmaps(ShdiRaster *raster, const Screen *screen)
+{
+    Rect bounds = {0, 0, raster->cols * raster->cell_width, raster->rows * raster->cell_height};
+    for (unsigned i = 0; i < screen->bitmap_count; ++i) {
+        Bitmap bitmap = screen->bitmaps[i];
+        bitmap.destination = raster_rect(raster, screen, bitmap.destination);
+        Rect clip = rect_intersection(raster_rect(raster, screen, bitmap.clip), bounds);
+        for (int y = clip.y; y < clip.y + clip.h; ++y) {
+            uint32_t *line = raster->image +
+                (size_t)(raster->padding_y + y) * raster->width + raster->padding_x;
+            for (int x = clip.x; x < clip.x + clip.w; ++x)
+                line[x] = bitmap_pixel(&bitmap, x, y, line[x]);
+        }
+    }
+}
+
 bool shdi_raster_present(ShdiRaster *raster, const Screen *screen)
 {
     if (!screen->cells || screen->cols != raster->cols || screen->rows != raster->rows) {
@@ -931,6 +979,7 @@ bool shdi_raster_present(ShdiRaster *raster, const Screen *screen)
         else
             fill(raster, 0, 0, raster->width, raster->height, screen->cells[0].ink.bg);
     }
+    Rect image = bitmap_damage(screen);
     for (int y = 0; y < screen->rows; y++) {
         const Cell *cells = screen->cells + y * screen->cols;
         const Cell *prior = raster->last + y * screen->cols;
@@ -940,7 +989,8 @@ bool shdi_raster_present(ShdiRaster *raster, const Screen *screen)
             for (int x = 0; x < screen->cols; x++) {
                 bool cursor = screen->cursor && screen->cursor_x == x && screen->cursor_y == y;
                 bool before = raster->cursor && raster->cursor_x == x && raster->cursor_y == y;
-                if (same_cell(&cells[x], &prior[x]) && cursor == before)
+                if (!inside(image, x, y) && !inside(raster->bitmap_damage, x, y) &&
+                    same_cell(&cells[x], &prior[x]) && cursor == before)
                     continue;
                 if (x < first)
                     first = x;
@@ -979,6 +1029,8 @@ bool shdi_raster_present(ShdiRaster *raster, const Screen *screen)
         };
 #endif
     }
+    paint_bitmaps(raster, screen);
+    raster->bitmap_damage = image;
 #ifdef USE_KMS
     if (raster->scanout) {
         if (full) {
@@ -1045,6 +1097,12 @@ void shdi_raster_size(const ShdiRaster *raster, int *cols, int *rows)
 {
     (void)raster;
     *cols = *rows = 0;
+}
+
+void shdi_raster_cell_size(const ShdiRaster *raster, int *width, int *height)
+{
+    (void)raster;
+    *width = *height = 0;
 }
 
 int shdi_raster_event_fd(const ShdiRaster *raster)

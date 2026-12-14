@@ -22,7 +22,7 @@ class NativeTerminalTests(unittest.TestCase):
         libraries = [] if sys.platform == "darwin" else ["-lutil"]
         subprocess.run(
             [*compiler, "-D_POSIX_C_SOURCE=200809L", "-std=c17", "-Wall", "-Wextra",
-             "-I", SOURCE, SOURCE / "terminal.c", Path(__file__).with_name("terminal.c"),
+             "-I", SOURCE, SOURCE / "terminal.c", SOURCE / "screen.c", Path(__file__).with_name("terminal.c"),
              *libraries, "-o", cls.driver],
             check=True,
         )
@@ -53,6 +53,9 @@ class NativeTerminalTests(unittest.TestCase):
 
     def test_ansi_colors_utf8_scrollback_and_alternate_screen(self):
         self.run_terminal("screen")
+
+    def test_chunked_bitmap_placement_and_deletion(self):
+        self.run_terminal("bitmap")
 
     def test_bash_sources_home_rc_and_follows_files_navigation(self):
         self.run_terminal("shell")

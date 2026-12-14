@@ -12,6 +12,7 @@ void shdi_raster_set_shaddai(bool);
 ShdiRaster *shdi_raster_snapshot(const char *font, int pixels, int cols, int rows);
 ShdiRaster *shdi_raster_drm(const char *card, const char *font, int pixels);
 void shdi_raster_size(const ShdiRaster *, int *cols, int *rows);
+void shdi_raster_cell_size(const ShdiRaster *, int *width, int *height);
 int shdi_raster_event_fd(const ShdiRaster *);
 bool shdi_raster_service(ShdiRaster *);
 bool shdi_raster_suspend(ShdiRaster *);

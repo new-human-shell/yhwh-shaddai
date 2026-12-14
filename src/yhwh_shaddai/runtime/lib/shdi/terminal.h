@@ -29,17 +29,26 @@ typedef struct {
 
 typedef struct ShdiTerminal ShdiTerminal;
 
+typedef struct { int rows, cols, cell_width, cell_height; } TerminalSize;
+typedef struct {
+    unsigned char *pixels;
+    int width, height, channels, row, col, x, y;
+    uint64_t revision;
+} TerminalImage;
+
 /* All coordinates are zero-based. Colors are 0xRRGGBB or -1 for the theme. */
 ShdiTerminal *shdi_terminal_open(const char *directory, const char *shell, int rows, int cols);
 ShdiTerminal *shdi_terminal_open_with_history(const char *directory, const char *shell,
-                                             int rows, int cols, int scrollback);
-ShdiTerminal *shdi_terminal_open_program(const char *directory, char *const argv[], int rows, int cols);
+                                             TerminalSize size, int scrollback);
+ShdiTerminal *shdi_terminal_open_program(const char *directory, char *const argv[], TerminalSize size);
 void shdi_terminal_close(ShdiTerminal *terminal);
 bool shdi_terminal_has_tasks(ShdiTerminal *terminal);
 int shdi_terminal_fd(const ShdiTerminal *terminal);
 int shdi_terminal_rows(const ShdiTerminal *terminal);
 int shdi_terminal_cols(const ShdiTerminal *terminal);
-bool shdi_terminal_resize(ShdiTerminal *terminal, int rows, int cols);
+bool shdi_terminal_resize(ShdiTerminal *terminal, TerminalSize size);
+const TerminalImage *shdi_terminal_image(const ShdiTerminal *terminal);
+int shdi_terminal_status(ShdiTerminal *terminal);
 
 /* Read returns 1 after consuming output, 0 when idle, and -1 when the PTY closes. */
 int shdi_terminal_read(ShdiTerminal *terminal);

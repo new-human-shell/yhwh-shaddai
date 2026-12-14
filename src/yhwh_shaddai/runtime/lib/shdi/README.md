@@ -13,8 +13,9 @@ make check
 
 An active numbered Linux virtual console uses DRM/KMS when it can open the
 display. FreeType renders antialiased text and GPM supplies pointer events.
-A PTY draws the same interface in terminal cells and uses the host’s mouse
-protocol. `--text` selects cells explicitly and `--drm` requires direct
+A PTY draws text in cells, uses the host’s mouse protocol, and displays media
+as bitmaps in Kitty-capable terminals. `--text` selects cells explicitly and
+`--drm` requires direct
 graphics. On NixOS, the checkout launchers use the bundled Nix shell when
 they need graphics and the system profile lacks FreeType headers. For a
 preview, either command accepts `--snapshot 112x32` and an optional

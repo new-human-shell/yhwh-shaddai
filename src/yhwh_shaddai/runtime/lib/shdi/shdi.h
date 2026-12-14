@@ -89,6 +89,8 @@ typedef struct {
     char *text_clipboard;
     bool cut, light, developer, running, dirty, snapshot, pasting, recording, shaddai;
     bool job_reports_directory;
+    bool terminal_only;
+    int program_status;
     int edition, resize_cells_x, resize_cells_y;
     int drag, drag_tab, drag_target;
     Rect rail, files, main, term, file_rows, editor_rows, media_rows, shell_rows, song_seek;
@@ -120,6 +122,14 @@ extern const size_t command_count;
 extern const char *const edition_ids[], *const edition_names[];
 
 static inline Tab *active(App *app) { return app->tabs[app->current]; }
+static inline TerminalSize terminal_size(const App *app, int rows, int cols)
+{
+    bool pixels = app->view.raster || app->view.kitty;
+    return (TerminalSize){.rows = rows, .cols = cols,
+                          .cell_width = pixels ? app->view.cell_width : 0,
+                          .cell_height = pixels ? app->view.cell_height : 0};
+}
+
 static inline struct shdi_content *active_content(App *app)
 {
     return active(app)->songs ? app->player : active(app)->content;

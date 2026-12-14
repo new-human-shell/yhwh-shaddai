@@ -987,7 +987,7 @@ static void workspace_shell(App *app, Rect body, struct shdi_content *content)
     Palette *p = &app->colors;
     if (content) {
         ContentDraw data = {app, body};
-        shdi_content_render(content, body.w, body.h, &data, workspace_art);
+        shdi_content_render(content, NULL, body, &data, workspace_art);
     }
     shell->page_rows = body.h - 2;
     int x = body.x + 1, width = max(0, body.w - 2);
@@ -1083,7 +1083,7 @@ static void main_view(App *app)
     }
     if (area.w < 1 || area.h < 1) return;
     ContentDraw data = {app, area};
-    shdi_content_render(content, area.w, area.h, &data, content_line);
+    shdi_content_render(content, &app->view, area, &data, content_line);
     hit(app, area, "@media", 0);
 }
 
@@ -1125,7 +1125,7 @@ static void terminal_grid(App *app, ShdiTerminal *shell, Rect rect, bool focused
 {
     Palette *p = &app->colors;
     if (rect.w <= 0 || rect.h <= 0) return;
-    shdi_terminal_resize(shell, rect.h, rect.w);
+    shdi_terminal_resize(shell, terminal_size(app, rect.h, rect.w));
     for (int row = 0; row < rect.h; ++row) {
         for (int column = 0; column < rect.w; ++column) {
             const ShdiTerminalCell *item = shdi_terminal_cell(shell, row, column);
@@ -1141,6 +1141,14 @@ static void terminal_grid(App *app, ShdiTerminal *shell, Rect rect, bool focused
             if (item->attrs & SHDI_TERMINAL_HIDDEN) format.fg = format.bg;
             screen_cell(&app->view, rect.x + column, rect.y + row, item->chars, item->width, format);
         }
+    }
+    const TerminalImage *image = shdi_terminal_image(shell);
+    if (image && (app->view.raster || app->view.kitty)) {
+        Rect clip = screen_pixel_rect(&app->view, rect);
+        Rect origin = screen_pixel_rect(&app->view, (Rect){rect.x + image->col, rect.y + image->row, 0, 0});
+        screen_add_bitmap(&app->view, (Bitmap){.pixels = image->pixels, .channels = image->channels,
+            .width = image->width, .height = image->height, .clip = clip, .revision = image->revision,
+            .destination = {origin.x + image->x, origin.y + image->y, image->width, image->height}});
     }
     int row, col;
     if (focused && app->overlay == CLOSED && shdi_terminal_cursor(shell, &row, &col)
@@ -1629,8 +1637,17 @@ void app_draw(App *app)
     app_layout(app);
     app->colors = theme_palette(app);
     app->view.cursor = false;
+    app->view.bitmap_count = 0;
     app->hit_count = 0;
     Palette *p = &app->colors;
+    if (app->terminal_only) {
+        Rect area = {0, 0, app->view.cols, app->view.rows};
+        app->program_rows[DOCUMENT] = area;
+        app->view.navigation_grid = false;
+        screen_fill(&app->view, area, ink(p->text, p->rail, 0));
+        terminal_grid(app, active(app)->programs[DOCUMENT], area, true);
+        return;
+    }
     const struct shdi_content *content = active_content(app);
     const bool fullscreen = shdi_content_fullscreen(content);
     app->view.navigation_grid = app->shaddai && !app->light && !fullscreen;
@@ -1652,6 +1669,7 @@ void app_draw(App *app)
         }
         shaddai_focus_frame(app);
     }
+    if (app->overlay != CLOSED) app->view.bitmap_count = 0;
     overlay(app);
     if (app->recording && app->view.cols > 2 && app->view.rows > 0) {
         int row = app->view.rows - 1;

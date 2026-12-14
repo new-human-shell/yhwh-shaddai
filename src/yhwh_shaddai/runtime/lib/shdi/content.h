@@ -2,6 +2,7 @@
 #define SHDI_CONTENT_H
 
 #include <stdbool.h>
+#include "screen.h"
 
 struct shdi_content;
 
@@ -38,11 +39,11 @@ bool shdi_content_action(struct shdi_content *, const char *action);
 bool shdi_content_click(struct shdi_content *, int row, int col);
 const char *shdi_content_command_at(const struct shdi_content *, int row, int col);
 bool shdi_content_tick(struct shdi_content *);
+int shdi_content_frame_fd(const struct shdi_content *);
 void shdi_content_activity(struct shdi_content *, const char *feature);
 void shdi_content_mode(struct shdi_content *, const char *mode, bool developer);
 void shdi_content_background(struct shdi_content *, const char *name);
-void shdi_content_render(struct shdi_content *, int width, int height,
-                         void *context, shdi_content_text);
+void shdi_content_render(struct shdi_content *, Screen *, Rect, void *context, shdi_content_text);
 void shdi_wadi_render(int width, int height, void *context, shdi_content_text);
 unsigned shdi_content_unread(const struct shdi_content *);
 bool shdi_content_playing(const struct shdi_content *);

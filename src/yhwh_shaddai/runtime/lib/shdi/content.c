@@ -48,7 +48,7 @@ struct track {
 };
 
 enum repeat_mode { REPEAT_ALL, REPEAT_ONE, SHUFFLE };
-enum { FRAME_WIDTH = 64, FRAME_HEIGHT = 36, FRAME_BYTES = FRAME_WIDTH * FRAME_HEIGHT * 3 };
+enum { MAX_IMAGE_EDGE = 2048, PDF_EDGE = 768 };
 
 struct playback {
     pid_t pid, decoder;
@@ -59,7 +59,9 @@ struct playback {
     double start, position, duration, volume, restart_decoder;
     char input[32768];
     size_t input_used, frame_used;
-    unsigned char frame[FRAME_BYTES], next_frame[FRAME_BYTES];
+    int frame_width, frame_height;
+    unsigned char *frame, *next_frame;
+    uint64_t frame_revision;
 };
 
 struct viewer {
@@ -69,6 +71,7 @@ struct viewer {
     int pan_x, pan_y;
     pid_t decoder, search_child;
     unsigned char *image, *incoming;
+    uint64_t revision;
     size_t used, capacity, search_used, search_capacity;
     bool search_ready;
 };
@@ -871,6 +874,8 @@ static void stop_player(struct playback *player)
         wait_child(player->pid);
     }
     free(player->path);
+    free(player->frame);
+    free(player->next_frame);
     *player = (struct playback){.fd = -1, .video_fd = -1, .track = -1, .volume = 100, .speed = 100};
 }
 
@@ -890,11 +895,17 @@ static void start_decoder(struct playback *player, double at)
     stop_decoder(player);
     int pipefd[2];
     player->decoder_failed = true;
+    player->restart_decoder = 0;
+    if (!player->next_frame)
+        return;
     if (pipe(pipefd) < 0)
         return;
-    char seek[32], speed[32];
+    char seek[32], speed[32], filter[200];
     snprintf(seek, sizeof seek, "%.0f", at);
     snprintf(speed, sizeof speed, "%d.%02d", player->speed / 100, player->speed % 100);
+    snprintf(filter, sizeof filter, "fps=%d,scale=%d:%d:force_original_aspect_ratio=decrease,format=rgb24,"
+             "pad=%d:%d:(ow-iw)/2:(oh-ih)/2", player->frame_width > 64 ? 15 : 8,
+             player->frame_width, player->frame_height, player->frame_width, player->frame_height);
     pid_t pid = fork();
     if (!pid) {
         close(pipefd[0]);
@@ -905,7 +916,7 @@ static void start_decoder(struct playback *player, double at)
         execlp("ffmpeg", "ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
                "-protocol_whitelist", "file,pipe",
                "-readrate", speed, "-ss", seek, "-i", player->path, "-an", "-sn", "-dn",
-               "-vf", "fps=8,scale=64:36:force_original_aspect_ratio=decrease,pad=64:36:(ow-iw)/2:(oh-ih)/2",
+               "-vf", filter,
                "-threads", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1", (char *)NULL);
         _exit(127);
     }
@@ -919,7 +930,6 @@ static void start_decoder(struct playback *player, double at)
     player->video_fd = pipefd[0];
     player->decoder = pid;
     player->decoder_failed = false;
-    player->restart_decoder = 0;
 }
 
 static bool start_player(struct shdi_content *content, const char *path, int track,
@@ -984,8 +994,6 @@ static bool start_player(struct shdi_content *content, const char *path, int tra
     };
     for (size_t i = 0; i < sizeof lines / sizeof lines[0]; ++i)
         media_message(player, lines[i]);
-    if (video)
-        start_decoder(player, at);
     return true;
 }
 
@@ -1085,8 +1093,9 @@ static bool media_frame(struct playback *player)
 {
     if (player->video_fd < 0)
         return false;
+    size_t size = (size_t)player->frame_width * player->frame_height * 3;
     ssize_t amount = read(player->video_fd, player->next_frame + player->frame_used,
-                          sizeof player->next_frame - player->frame_used);
+                          size - player->frame_used);
     if (amount < 0)
         return false;
     if (amount == 0) {
@@ -1096,11 +1105,22 @@ static bool media_frame(struct playback *player)
         return player->decoder_failed;
     }
     player->frame_used += (size_t)amount;
-    if (player->frame_used < sizeof player->next_frame)
+    if (player->frame_used < size)
         return false;
-    memcpy(player->frame, player->next_frame, sizeof player->frame);
+    unsigned char *previous = player->frame;
+    player->frame = player->next_frame;
+    player->next_frame = previous;
     player->frame_used = 0;
+    player->frame_revision = screen_bitmap_revision();
     return player->has_frame = true;
+}
+
+int shdi_content_frame_fd(const struct shdi_content *content)
+{
+    if (!content)
+        return -1;
+    return content->view == SHDI_CONTENT_IMAGE || content->view == SHDI_CONTENT_PDF ?
+        content->viewer.fd : content->player.video_fd;
 }
 
 bool shdi_content_playing(const struct shdi_content *content)
@@ -1334,7 +1354,7 @@ static int body_wrap(void *context, shdi_content_text draw, int y, int x, int wi
 }
 
 static bool viewer_action(struct shdi_content *content, const char *action);
-static void render_viewer(struct shdi_content *content, void *context, shdi_content_text draw);
+static void render_viewer(struct shdi_content *content, Screen *, Rect, void *context, shdi_content_text draw);
 static bool viewer_open(struct shdi_content *content, enum shdi_content_view view, const char *path);
 
 static bool viewer_active(enum shdi_content_view view)
@@ -1890,27 +1910,58 @@ static void render_songs(struct shdi_content *content, void *context, shdi_conte
     }
 }
 
-static void render_media(struct shdi_content *content, void *context, shdi_content_text draw)
+static void render_video_cells(Bitmap frame, int width, int height, void *context,
+                               shdi_content_text draw)
+{
+    int area_width = width;
+    int area_height = (int)((double)width * frame.height / frame.width / 2 + .5);
+    if (area_height > height) {
+        area_height = height;
+        area_width = area_height * 2 * frame.width / frame.height;
+    }
+    frame.destination = (Rect){(width - area_width) / 2, (height - area_height) / 2,
+                               area_width, area_height};
+    for (int y = 0; y < area_height; ++y)
+        for (int x = 0; x < area_width; ++x) {
+            int row = frame.destination.y + y, col = frame.destination.x + x;
+            unsigned rgb = bitmap_pixel(&frame, col, row, 0);
+            draw(context, row, col, " ", (enum shdi_content_style)(SHDI_CONTENT_PIXEL | rgb));
+        }
+}
+
+static void render_media(struct shdi_content *content, Screen *screen, Rect area,
+                         void *context, shdi_content_text draw)
 {
     struct playback *player = &content->player;
     int width = content->width, height = content->height;
-    if (player->has_frame && width > 0 && height > 3) {
-        int area_width = width;
-        int area_height = (int)((double)width * 9 / 16 / 2.0 + .5);
-        if (area_height > height - 2) {
-            area_height = height - 2;
-            area_width = area_height * 32 / 9;
+    Rect picture = {area.x, area.y, area.w, height - 2};
+    if (player->video && !player->frame_width && picture.h > 0) {
+        int pixels = 64;
+        if (screen && (screen->raster || screen->kitty)) {
+            Rect bounds = screen_pixel_rect(screen, picture);
+            pixels = limit(bounds.w, 64, 1280);
+            if (pixels * 9 / 16 > bounds.h)
+                pixels = limit(bounds.h * 16 / 9, 64, 1280);
         }
-        int origin_x = (width - area_width) / 2, origin_y = (height - 2 - area_height) / 2;
-        for (int y = 0; y < area_height; ++y)
-            for (int x = 0; x < area_width; ++x) {
-                int sx = x * FRAME_WIDTH / area_width;
-                int sy = y * FRAME_HEIGHT / area_height;
-                const unsigned char *pixel = player->frame + (sy * FRAME_WIDTH + sx) * 3;
-                unsigned rgb = ((unsigned)pixel[0] << 16) | ((unsigned)pixel[1] << 8) | pixel[2];
-                draw(context, origin_y + y, origin_x + x, " ",
-                     (enum shdi_content_style)(SHDI_CONTENT_PIXEL | rgb));
-            }
+        player->frame_width = pixels;
+        player->frame_height = pixels * 9 / 16;
+        size_t bytes = (size_t)player->frame_width * player->frame_height * 3;
+        player->frame = malloc(bytes);
+        player->next_frame = malloc(bytes);
+        if (player->frame && player->next_frame)
+            start_decoder(player, player->position);
+        else {
+            free(player->frame);
+            free(player->next_frame);
+            player->frame = player->next_frame = NULL;
+            player->decoder_failed = true;
+        }
+    }
+    if (player->has_frame && height > 3) {
+        Bitmap bitmap = {.pixels = player->frame, .width = player->frame_width,
+                         .height = player->frame_height, .channels = 3, .revision = player->frame_revision};
+        if (!screen_fit_bitmap(screen, picture, bitmap, 100, NULL, NULL))
+            render_video_cells(bitmap, width, picture.h, context, draw);
     } else {
         int middle = width > 32 ? (width - 32) / 2 : 0;
         const char *message = shdi_content_playing(content) ? "Loading video…" : shdi_content_status(content);
@@ -2051,13 +2102,13 @@ static void render_welcome(struct shdi_content *content, void *context, shdi_con
         body_wrap(context, draw, body_y, x, block, height - body_y, 0, body);
 }
 
-void shdi_content_render(struct shdi_content *content, int width, int height,
+void shdi_content_render(struct shdi_content *content, Screen *screen, Rect area,
                          void *context, shdi_content_text draw)
 {
-    if (!content || !draw || width < 1 || height < 1)
+    if (!content || !draw || area.w < 1 || area.h < 1)
         return;
-    content->width = width;
-    content->height = height;
+    content->width = area.w;
+    content->height = area.h;
     switch (content->view) {
     case SHDI_CONTENT_INBOX:
         render_mail(content, context, draw);
@@ -2066,11 +2117,11 @@ void shdi_content_render(struct shdi_content *content, int width, int height,
         render_songs(content, context, draw);
         break;
     case SHDI_CONTENT_VIDEO:
-        render_media(content, context, draw);
+        render_media(content, screen, area, context, draw);
         break;
     case SHDI_CONTENT_IMAGE:
     case SHDI_CONTENT_PDF:
-        render_viewer(content, context, draw);
+        render_viewer(content, screen, area, context, draw);
         break;
     case SHDI_CONTENT_WELCOME:
         render_welcome(content, context, draw);
@@ -2409,8 +2460,11 @@ static bool viewer_decode(struct viewer *viewer, bool pdf, int page)
     int pipes[2];
     if (pipe(pipes) < 0)
         return false;
-    char number[20];
+    char number[20], pdf_edge[20], filter[100];
     snprintf(number, sizeof number, "%d", page);
+    snprintf(pdf_edge, sizeof pdf_edge, "%d", PDF_EDGE);
+    snprintf(filter, sizeof filter, "scale='min(iw,%d)':'min(ih,%d)':force_original_aspect_ratio=decrease:flags=lanczos",
+             MAX_IMAGE_EDGE, MAX_IMAGE_EDGE);
     pid_t pid = fork();
     if (!pid) {
         close(pipes[0]);
@@ -2420,11 +2474,11 @@ static bool viewer_decode(struct viewer *viewer, bool pdf, int page)
         quiet_stdio(STDOUT_FILENO);
         if (pdf)
             execlp("pdftoppm", "pdftoppm", "-f", number, "-l", number, "-singlefile",
-                   "-scale-to", "768", viewer->path, (char *)NULL);
+                   "-scale-to", pdf_edge, viewer->path, (char *)NULL);
         else
             execlp("ffmpeg", "ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
                    "-protocol_whitelist", "file,pipe", "-i", viewer->path, "-an", "-sn", "-dn",
-                   "-vf", "scale=768:768:force_original_aspect_ratio=decrease",
+                   "-vf", filter,
                    "-frames:v", "1", "-threads", "1", "-c:v", "ppm",
                    "-f", "image2pipe", "pipe:1", (char *)NULL);
         _exit(127);
@@ -2473,7 +2527,7 @@ static unsigned ppm_number(const unsigned char **position, const unsigned char *
             ++cursor;
     }
     unsigned value = 0;
-    while (cursor < limit && isdigit(*cursor) && value <= 768)
+    while (cursor < limit && isdigit(*cursor) && value <= MAX_IMAGE_EDGE)
         value = value * 10 + (unsigned)(*cursor++ - '0');
     *position = cursor;
     return value;
@@ -2486,7 +2540,7 @@ static bool viewer_ppm(struct viewer *viewer)
     const unsigned char *start = viewer->incoming + 2, *end = viewer->incoming + viewer->used;
     unsigned width = ppm_number(&start, end), height = ppm_number(&start, end);
     unsigned maximum = ppm_number(&start, end);
-    if (!width || width > 768 || !height || height > 768 || maximum != 255 ||
+    if (!width || width > MAX_IMAGE_EDGE || !height || height > MAX_IMAGE_EDGE || maximum != 255 ||
         start >= end || !isspace(*start++))
         return false;
     size_t length = (size_t)width * height * 3;
@@ -2500,6 +2554,7 @@ static bool viewer_ppm(struct viewer *viewer)
     viewer->width = (int)width;
     viewer->height = (int)height;
     viewer->page = viewer->loading_page;
+    viewer->revision = screen_bitmap_revision();
     return true;
 }
 
@@ -2518,7 +2573,7 @@ static bool viewer_tick(struct shdi_content *content)
             break;
         if (received < 0 && errno == EINTR)
             continue;
-        if (received > 0 && viewer->used + (size_t)received <= 768 * 768 * 3 + 8192) {
+        if (received > 0 && viewer->used + (size_t)received <= MAX_IMAGE_EDGE * MAX_IMAGE_EDGE * 3 + 8192) {
             size_t need = viewer->used + (size_t)received;
             if (need > viewer->capacity) {
                 unsigned char *in = realloc(viewer->incoming, need + 8192);
@@ -2660,7 +2715,8 @@ static bool viewer_action(struct shdi_content *content, const char *action)
     return true;
 }
 
-static void render_viewer(struct shdi_content *content, void *context, shdi_content_text draw)
+static void render_viewer(struct shdi_content *content, Screen *screen, Rect area,
+                          void *context, shdi_content_text draw)
 {
     int width = content->width, height = content->height;
     struct viewer *viewer = &content->viewer;
@@ -2668,7 +2724,13 @@ static void render_viewer(struct shdi_content *content, void *context, shdi_cont
         return;
     bool pdf = content->view == SHDI_CONTENT_PDF;
     int top = pdf ? 1 : 0, image_height = height - top - 1;
-    if (viewer->image) {
+    Bitmap bitmap = {.pixels = viewer->image, .width = viewer->width, .height = viewer->height,
+                     .channels = 3, .rotation = viewer->rotation, .revision = viewer->revision};
+    if (!viewer->image) {
+        draw(context, height / 2, width > 44 ? (width - 44) / 2 : 0,
+             viewer->fd >= 0 ? "Loading preview…" : content->status, SHDI_CONTENT_DIM);
+    } else if (!screen_fit_bitmap(screen, (Rect){area.x, area.y + 1, width, height - 2},
+                                  bitmap, viewer->zoom, &viewer->pan_x, &viewer->pan_y)) {
         int source_w = viewer->rotation % 2 ? viewer->height : viewer->width;
         int source_h = viewer->rotation % 2 ? viewer->width : viewer->height;
         int area_w = width;
@@ -2700,9 +2762,6 @@ static void render_viewer(struct shdi_content *content, void *context, shdi_cont
                 unsigned rgb = ((unsigned)p[0] << 16) | ((unsigned)p[1] << 8) | p[2];
                 draw(context, y, x, " ", (enum shdi_content_style)(SHDI_CONTENT_PIXEL | rgb));
             }
-    } else {
-        draw(context, height / 2, width > 44 ? (width - 44) / 2 : 0,
-             viewer->fd >= 0 ? "Loading preview…" : content->status, SHDI_CONTENT_DIM);
     }
     draw(context, 0, 1, "‹", SHDI_CONTENT_ACCENT);
     if (width > 30) {

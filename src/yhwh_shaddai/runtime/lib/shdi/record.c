@@ -223,6 +223,10 @@ static const Screen *fixed_canvas(ShdiRecorder *record, const Screen *source)
     canvas->cursor = source->cursor && source->cursor_x < cols && source->cursor_y < rows;
     canvas->cursor_x = source->cursor_x;
     canvas->cursor_y = source->cursor_y;
+    canvas->cell_width = source->cell_width;
+    canvas->cell_height = source->cell_height;
+    canvas->bitmap_count = source->bitmap_count;
+    memcpy(canvas->bitmaps, source->bitmaps, sizeof canvas->bitmaps);
     return canvas;
 }
 

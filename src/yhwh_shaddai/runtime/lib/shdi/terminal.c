@@ -2,6 +2,7 @@
 #define _XOPEN_SOURCE 700
 
 #include "terminal.h"
+#include "screen.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -45,19 +46,22 @@ typedef struct {
     ShdiTerminalCell *cells;
     Cursor cursor, saved;
     int top, bottom;
-} Screen;
+    TerminalImage image;
+} TerminalScreen;
 
 typedef struct {
     ShdiTerminalCell *cells;
     int width;
 } HistoryLine;
 
-typedef enum { GROUND, ESCAPE, ESC_INTERMEDIATE, CSI, OSC, OSC_ESCAPE, STRING, STRING_ESCAPE } ParseState;
+typedef enum { GROUND, ESCAPE, ESC_INTERMEDIATE, CSI, OSC, OSC_ESCAPE,
+               STRING, STRING_ESCAPE, KITTY, KITTY_ESCAPE } ParseState;
 
 struct ShdiTerminal {
     int fd, rows, cols;
+    int cell_width, cell_height, status;
     pid_t child;
-    Screen normal, alternate, *screen;
+    TerminalScreen normal, alternate, *screen;
     bool cursor_visible, wrap, origin, insert, application_cursor, bracketed_paste;
     bool mouse_tracking;
     bool g0_graphics, g1_graphics, shifted;
@@ -67,8 +71,10 @@ struct ShdiTerminal {
     ParseState parse;
     unsigned codepoint, utf_minimum, utf_remaining;
     wchar_t last_printable;
-    char sequence[PATH_MAX + 128];
+    char sequence[PATH_MAX + 4352];
     size_t sequence_length;
+    TerminalImage upload;
+    size_t upload_used, upload_size;
     HistoryLine *history;
     int history_limit, history_next, history_count, scroll_offset;
     unsigned char *input;
@@ -109,8 +115,10 @@ static void fill(ShdiTerminalCell *cells, size_t count, ShdiTerminalCell value)
     for (size_t index = 0; index < count; ++index) cells[index] = value;
 }
 
-static void reset_screen(Screen *screen, int rows, int cols)
+static void reset_screen(TerminalScreen *screen, int rows, int cols)
 {
+    free(screen->image.pixels);
+    screen->image = (TerminalImage){0};
     screen->top = 0;
     screen->bottom = rows - 1;
     screen->cursor = (Cursor){ .style = normal_style };
@@ -118,7 +126,7 @@ static void reset_screen(Screen *screen, int rows, int cols)
     fill(screen->cells, (size_t)rows * (size_t)cols, empty_cell);
 }
 
-static ShdiTerminalCell *line_at(const ShdiTerminal *terminal, const Screen *screen, int row)
+static ShdiTerminalCell *line_at(const ShdiTerminal *terminal, const TerminalScreen *screen, int row)
 {
     return screen->cells + (size_t)row * (size_t)terminal->cols;
 }
@@ -151,7 +159,7 @@ static void history_append(ShdiTerminal *terminal, const ShdiTerminalCell *line)
 
 static void scroll_region(ShdiTerminal *terminal, int top, int bottom, int amount)
 {
-    Screen *screen = terminal->screen;
+    TerminalScreen *screen = terminal->screen;
     int count = clamp(abs(amount), 0, bottom - top + 1);
     if (!count) return;
     int keep = bottom - top + 1 - count;
@@ -174,7 +182,7 @@ static void scroll_region(ShdiTerminal *terminal, int top, int bottom, int amoun
 
 static void index_line(ShdiTerminal *terminal, bool reverse)
 {
-    Screen *screen = terminal->screen;
+    TerminalScreen *screen = terminal->screen;
     Cursor *cursor = &screen->cursor;
     cursor->wrap_pending = false;
     if (reverse && cursor->row == screen->top) scroll_region(terminal, screen->top, screen->bottom, -1);
@@ -184,7 +192,7 @@ static void index_line(ShdiTerminal *terminal, bool reverse)
 
 static void move_cursor(ShdiTerminal *terminal, int row, int col)
 {
-    Screen *screen = terminal->screen;
+    TerminalScreen *screen = terminal->screen;
     screen->cursor.row = clamp(row, terminal->origin ? screen->top : 0,
                               terminal->origin ? screen->bottom : terminal->rows - 1);
     screen->cursor.col = clamp(col, 0, terminal->cols - 1);
@@ -231,7 +239,7 @@ static void shift_characters(ShdiTerminal *terminal, int amount)
 static void put_character(ShdiTerminal *terminal, wchar_t value)
 {
     static const wchar_t special[] = L"◆▒␉␌␍␊°±␤␋┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£·";
-    Screen *screen = terminal->screen;
+    TerminalScreen *screen = terminal->screen;
     Cursor *cursor = &screen->cursor;
     if ((terminal->shifted ? terminal->g1_graphics : terminal->g0_graphics)
             && value >= 0x60 && value <= 0x7e)
@@ -389,7 +397,7 @@ int32_t shdi_ls_color(const char *settings, const char *kind)
 
 static void erase_screen(ShdiTerminal *terminal, int type)
 {
-    Screen *screen = terminal->screen;
+    TerminalScreen *screen = terminal->screen;
     Cursor *cursor = &screen->cursor;
     int row = cursor->row;
     switch (type) {
@@ -472,7 +480,7 @@ static void csi_dispatch(ShdiTerminal *terminal, unsigned char final)
         else return;
     }
 
-    Screen *screen = terminal->screen;
+    TerminalScreen *screen = terminal->screen;
     Cursor *cursor = &screen->cursor;
     int row = cursor->row, col = cursor->col;
     int first = params[0] < 0 ? 0 : params[0], amount = positive(first);
@@ -659,6 +667,114 @@ static void osc_dispatch(ShdiTerminal *terminal)
     }
 }
 
+static void clear_upload(ShdiTerminal *terminal)
+{
+    free(terminal->upload.pixels);
+    terminal->upload = (TerminalImage){0};
+    terminal->upload_used = terminal->upload_size = 0;
+}
+
+static int base64_value(unsigned char c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    if (c == '=') return 0;
+    return -1;
+}
+
+static bool upload_pixels(ShdiTerminal *terminal, const char *data)
+{
+    size_t length = strlen(data);
+    if (!terminal->upload.pixels || length % 4 || length > 4096)
+        return false;
+    unsigned char *pixels = terminal->upload.pixels;
+    for (size_t i = 0; i < length; i += 4) {
+        int a = base64_value(data[i]), b = base64_value(data[i + 1]);
+        int c = base64_value(data[i + 2]), d = base64_value(data[i + 3]);
+        unsigned bytes = 3 - (data[i + 3] == '=') - (data[i + 2] == '=');
+        if ((a | b | c | d) < 0 || terminal->upload_size - terminal->upload_used < bytes ||
+            data[i] == '=' || data[i + 1] == '=' ||
+            (bytes < 3 && i + 4 != length) || (data[i + 2] == '=' && data[i + 3] != '='))
+            return false;
+        pixels[terminal->upload_used++] = (unsigned char)(a << 2 | b >> 4);
+        if (bytes > 1) pixels[terminal->upload_used++] = (unsigned char)(b << 4 | c >> 2);
+        if (bytes > 2) pixels[terminal->upload_used++] = (unsigned char)(c << 6 | d);
+    }
+    return true;
+}
+
+/* Direct RGB/RGBA transfer and placement at the cursor, as used by mpv and Danger. */
+static void kitty_dispatch(ShdiTerminal *terminal)
+{
+    char *sequence = terminal->sequence;
+    sequence[terminal->sequence_length] = 0;
+    if (!terminal->cell_width || sequence[0] != 'G')
+        return;
+    char *data = strchr(sequence, ';');
+    if (!data)
+        return;
+    *data++ = 0;
+    char action = 0, transport = 'd';
+    int format = 32, width = 0, height = 0, x = 0, y = 0;
+    bool more = false, compressed = false;
+    char *state;
+    for (const char *key = strtok_r(sequence + 1, ",", &state); key;
+         key = strtok_r(NULL, ",", &state)) {
+        if (!key[0] || key[1] != '=' || !key[2])
+            continue;
+        long number = strtol(key + 2, NULL, 10);
+        int value = number >= 0 && number <= 4096 ? (int)number : 0;
+        switch (key[0]) {
+        case 'a': action = key[2]; break;
+        case 't': transport = key[2]; break;
+        case 'f': format = value; break;
+        case 's': width = value; break;
+        case 'v': height = value; break;
+        case 'm': more = value == 1; break;
+        case 'X': x = value; break;
+        case 'Y': y = value; break;
+        case 'o': compressed = true; break;
+        }
+    }
+    TerminalScreen *screen = terminal->screen;
+    if (action == 'd') {
+        clear_upload(terminal);
+        free(screen->image.pixels);
+        screen->image = (TerminalImage){0};
+        return;
+    }
+    if (action == 'T') {
+        clear_upload(terminal);
+        int channels = format / 8;
+        size_t size = (size_t)width * height * channels;
+        if ((format != 24 && format != 32) || !size || size > 32u * 1024 * 1024 ||
+            transport != 'd' || compressed || x >= terminal->cell_width || y >= terminal->cell_height)
+            return;
+        unsigned char *pixels = malloc(size);
+        if (!pixels)
+            return;
+        terminal->upload = (TerminalImage){.pixels = pixels, .width = width, .height = height,
+            .channels = channels, .row = screen->cursor.row, .col = screen->cursor.col, .x = x, .y = y};
+        terminal->upload_size = size;
+    } else if (action) {
+        return;
+    }
+    if (!upload_pixels(terminal, data)) {
+        clear_upload(terminal);
+    } else if (!more) {
+        if (terminal->upload_used == terminal->upload_size) {
+            free(screen->image.pixels);
+            screen->image = terminal->upload;
+            screen->image.revision = screen_bitmap_revision();
+            terminal->upload.pixels = NULL;
+        }
+        clear_upload(terminal);
+    }
+}
+
 static void reset_terminal(ShdiTerminal *terminal)
 {
     terminal->screen = &terminal->normal;
@@ -686,13 +802,14 @@ static void control(ShdiTerminal *terminal, unsigned char byte)
 
 static void escape_command(ShdiTerminal *terminal, unsigned char byte)
 {
-    Screen *screen = terminal->screen;
+    TerminalScreen *screen = terminal->screen;
     terminal->parse = GROUND;
     terminal->sequence_length = 0;
     switch (byte) {
     case '[': terminal->parse = CSI; break;
     case ']': terminal->parse = OSC; break;
-    case 'P': case 'X': case '^': case '_': terminal->parse = STRING; break;
+    case 'P': case 'X': case '^': terminal->parse = STRING; break;
+    case '_': terminal->parse = terminal->cell_width ? KITTY : STRING; break;
     case '(': case ')': case '*': case '+': case '%': case '#':
         terminal->intermediate = byte;
         terminal->parse = ESC_INTERMEDIATE;
@@ -791,6 +908,14 @@ static void byte_input(ShdiTerminal *terminal, unsigned char byte)
     case STRING_ESCAPE:
         terminal->parse = byte == '\\' ? GROUND : STRING;
         break;
+    case KITTY:
+        if (byte == 0x1b) terminal->parse = KITTY_ESCAPE;
+        else append_sequence(terminal, byte);
+        break;
+    case KITTY_ESCAPE:
+        if (byte == '\\') kitty_dispatch(terminal);
+        terminal->parse = GROUND;
+        break;
     }
 }
 
@@ -877,8 +1002,9 @@ static void child_shell(const ShdiTerminal *terminal, const char *shell, const c
 }
 
 static ShdiTerminal *open_terminal(const char *directory, const char *shell, char *const argv[],
-                                 int rows, int cols, int scrollback)
+                                 TerminalSize geometry, int scrollback)
 {
+    int rows = geometry.rows, cols = geometry.cols;
     if (!valid_size(rows, cols) || (argv && !argv[0])) {
         errno = EINVAL;
         return NULL;
@@ -890,6 +1016,8 @@ static ShdiTerminal *open_terminal(const char *directory, const char *shell, cha
     terminal->program = argv != NULL;
     terminal->rows = rows;
     terminal->cols = cols;
+    terminal->cell_width = geometry.cell_width;
+    terminal->cell_height = geometry.cell_height;
     terminal->history_limit = clamp(scrollback, 0, MAX_HISTORY_LINES);
     if (terminal->history_limit) {
         terminal->history = calloc((size_t)terminal->history_limit, sizeof(*terminal->history));
@@ -936,7 +1064,9 @@ static ShdiTerminal *open_terminal(const char *directory, const char *shell, cha
         }
     }
 
-    struct winsize size = { .ws_row = (unsigned short)rows, .ws_col = (unsigned short)cols };
+    struct winsize size = { .ws_row = (unsigned short)rows, .ws_col = (unsigned short)cols,
+        .ws_xpixel = (unsigned short)(cols * geometry.cell_width),
+        .ws_ypixel = (unsigned short)(rows * geometry.cell_height) };
     int master;
     pid_t child = forkpty(&master, NULL, NULL, &size);
     if (child < 0) goto fail;
@@ -968,6 +1098,10 @@ static ShdiTerminal *open_terminal(const char *directory, const char *shell, cha
         };
         for (size_t index = 0; index < sizeof(detached) / sizeof(*detached); ++index)
             unsetenv(detached[index]);
+        if (geometry.cell_width)
+            setenv("YHWH_PTY_GRAPHICS", "rgb", 1);
+        else
+            unsetenv("YHWH_PTY_GRAPHICS");
         if (argv) execvp(argv[0], argv);
         else child_shell(terminal, shell, runtime, startup);
         const char *command = argv ? argv[0] : shell;
@@ -991,22 +1125,23 @@ fail: {
 
 ShdiTerminal *shdi_terminal_open(const char *directory, const char *shell, int rows, int cols)
 {
-    return shdi_terminal_open_with_history(directory, shell, rows, cols, DEFAULT_HISTORY_LINES);
+    return shdi_terminal_open_with_history(directory, shell, (TerminalSize){.rows = rows, .cols = cols},
+                                           DEFAULT_HISTORY_LINES);
 }
 
 ShdiTerminal *shdi_terminal_open_with_history(const char *directory, const char *shell,
-                                             int rows, int cols, int scrollback)
+                                             TerminalSize size, int scrollback)
 {
-    return open_terminal(directory, shell, NULL, rows, cols, scrollback);
+    return open_terminal(directory, shell, NULL, size, scrollback);
 }
 
-ShdiTerminal *shdi_terminal_open_program(const char *directory, char *const argv[], int rows, int cols)
+ShdiTerminal *shdi_terminal_open_program(const char *directory, char *const argv[], TerminalSize size)
 {
     if (!argv) {
         errno = EINVAL;
         return NULL;
     }
-    return open_terminal(directory, NULL, argv, rows, cols, DEFAULT_HISTORY_LINES);
+    return open_terminal(directory, NULL, argv, size, DEFAULT_HISTORY_LINES);
 }
 
 static void close_master(ShdiTerminal *terminal)
@@ -1025,10 +1160,17 @@ static bool reap_child(ShdiTerminal *terminal, int flags)
     do { result = waitpid(terminal->child, &status, flags); } while (result < 0 && errno == EINTR);
     if (result == terminal->child || (result < 0 && errno == ECHILD)) {
         terminal->exited_successfully = result == terminal->child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        terminal->status = result != terminal->child ? 1 :
+            WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
         terminal->child = -1;
         return true;
     }
     return false;
+}
+
+int shdi_terminal_status(ShdiTerminal *terminal)
+{
+    return reap_child(terminal, WNOHANG) ? terminal->status : -1;
 }
 
 bool shdi_terminal_program_finished(ShdiTerminal *terminal)
@@ -1083,6 +1225,9 @@ void shdi_terminal_close(ShdiTerminal *terminal)
     free(terminal->history);
     free(terminal->normal.cells);
     free(terminal->alternate.cells);
+    free(terminal->normal.image.pixels);
+    free(terminal->alternate.image.pixels);
+    clear_upload(terminal);
     free(terminal->input);
     free(terminal);
 }
@@ -1091,7 +1236,7 @@ int shdi_terminal_fd(const ShdiTerminal *terminal) { return terminal->fd; }
 int shdi_terminal_rows(const ShdiTerminal *terminal) { return terminal->rows; }
 int shdi_terminal_cols(const ShdiTerminal *terminal) { return terminal->cols; }
 
-static void resize_screen(ShdiTerminal *terminal, Screen *screen, ShdiTerminalCell *target,
+static void resize_screen(ShdiTerminal *terminal, TerminalScreen *screen, ShdiTerminalCell *target,
                           int rows, int cols)
 {
     int skip = screen->cursor.row >= rows ? screen->cursor.row - rows + 1 : 0;
@@ -1117,9 +1262,12 @@ static void resize_screen(ShdiTerminal *terminal, Screen *screen, ShdiTerminalCe
     screen->saved.wrap_pending = false;
 }
 
-bool shdi_terminal_resize(ShdiTerminal *terminal, int rows, int cols)
+bool shdi_terminal_resize(ShdiTerminal *terminal, TerminalSize geometry)
 {
-    if (rows == terminal->rows && cols == terminal->cols) return true;
+    int rows = geometry.rows, cols = geometry.cols;
+    if (rows == terminal->rows && cols == terminal->cols &&
+        geometry.cell_width == terminal->cell_width && geometry.cell_height == terminal->cell_height)
+        return true;
     if (!valid_size(rows, cols)) return false;
     size_t bytes = (size_t)rows * (size_t)cols * sizeof(ShdiTerminalCell);
     ShdiTerminalCell *normal = malloc(bytes), *alternate = malloc(bytes);
@@ -1132,11 +1280,20 @@ bool shdi_terminal_resize(ShdiTerminal *terminal, int rows, int cols)
     resize_screen(terminal, &terminal->alternate, alternate, rows, cols);
     terminal->rows = rows;
     terminal->cols = cols;
+    terminal->cell_width = geometry.cell_width;
+    terminal->cell_height = geometry.cell_height;
     if (terminal->fd >= 0) {
-        struct winsize size = { .ws_row = (unsigned short)rows, .ws_col = (unsigned short)cols };
+        struct winsize size = { .ws_row = (unsigned short)rows, .ws_col = (unsigned short)cols,
+            .ws_xpixel = (unsigned short)(cols * geometry.cell_width),
+            .ws_ypixel = (unsigned short)(rows * geometry.cell_height) };
         ioctl(terminal->fd, TIOCSWINSZ, &size);
     }
     return true;
+}
+
+const TerminalImage *shdi_terminal_image(const ShdiTerminal *terminal)
+{
+    return terminal->scroll_offset || !terminal->screen->image.pixels ? NULL : &terminal->screen->image;
 }
 
 bool shdi_terminal_wants_write(const ShdiTerminal *terminal)

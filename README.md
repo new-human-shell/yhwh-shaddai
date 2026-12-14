@@ -14,10 +14,15 @@ yhwh shaddai ~/Documents
 
 The first workspace launch builds its C runtime using GNU Make and a C
 compiler. Bash supplies the prefix and shell configuration. FreeType headers
-enable antialiased text and pixel previews. On a numbered Linux console,
-the graphics build uses DRM/KMS when available. GPM supplies console mouse
-input. Use `--text` for character cells. FFmpeg and mpv provide video
-and recording, yt-dlp provides online songs, and Poppler provides PDF previews.
+enable antialiased text on numbered Linux consoles with DRM/KMS. GPM supplies
+console mouse input. In a PTY, Kitty and Ghostty can display the same media
+bitmaps in the workspace. Use `--text` for character cells. FFmpeg and mpv
+provide video and recording, yt-dlp provides online songs, and Poppler
+provides PDF previews.
+
+Use `shdi terminal -- COMMAND` or `shaddai terminal -- COMMAND` to give a
+program the whole display. Embedded programs receive the pane's pixel
+dimensions and can draw with direct Kitty graphics.
 
 Run `make check` to build and test both terminal layouts. `make install` and
 `make develop` honor `PREFIX`, which defaults to `~/.global`. See the

@@ -63,7 +63,7 @@ static void terminal_screen(const char *directory)
         "read wait; printf '\\033[?1049l\\033[?25h\\r\\nONE\\r\\nTWO\\r\\nTHREE\\r\\nF\\033[3b'; "
         "read wait", NULL};
 
-    ShdiTerminal *terminal = shdi_terminal_open_program(directory, program, 4, 30);
+    ShdiTerminal *terminal = shdi_terminal_open_program(directory, program, (TerminalSize){.rows = 4, .cols = 30});
     assert(terminal);
     wait_for_text(terminal, L"NORMAL");
     assert(shdi_terminal_cell(terminal, 0, 0)->fg == 0x4080bf);
@@ -80,7 +80,7 @@ static void terminal_screen(const char *directory)
     assert(shdi_terminal_cursor(terminal, NULL, NULL));
     shdi_terminal_scroll(terminal, 2);
     assert(contains(terminal, L"NORMAL"));
-    assert(shdi_terminal_resize(terminal, 5, 31));
+    assert(shdi_terminal_resize(terminal, (TerminalSize){.rows = 5, .cols = 31}));
     assert(shdi_terminal_rows(terminal) == 5 && shdi_terminal_cols(terminal) == 31);
     shdi_terminal_close(terminal);
 }
@@ -103,7 +103,7 @@ static void terminal_shell(const char *directory)
 static void terminal_program_exit(const char *directory)
 {
     char *program[] = {"sh", "-c", "printf '\\033[?1049hFULLSCREEN\\033[?1049l'", NULL};
-    ShdiTerminal *terminal = shdi_terminal_open_program(directory, program, 4, 30);
+    ShdiTerminal *terminal = shdi_terminal_open_program(directory, program, (TerminalSize){.rows = 4, .cols = 30});
     assert(terminal);
     const struct timespec delay = { .tv_nsec = 10000000 };
     bool finished = false;
@@ -116,10 +116,33 @@ static void terminal_program_exit(const char *directory)
     shdi_terminal_close(terminal);
 
     program[2] = "printf 'ordinary output'";
-    terminal = shdi_terminal_open_program(directory, program, 4, 30);
+    terminal = shdi_terminal_open_program(directory, program, (TerminalSize){.rows = 4, .cols = 30});
     assert(terminal);
     wait_for_text(terminal, L"ordinary output");
     assert(!shdi_terminal_program_finished(terminal));
+    shdi_terminal_close(terminal);
+}
+
+static void terminal_bitmap(const char *directory)
+{
+    char *program[] = {"sh", "-c",
+        "stty -echo; printf '\\033[?1049h\\033[2;3H\\033_Ga=T,f=24,s=2,v=1,m=1;/wAA\\033\\\\PART'; "
+        "read wait; printf '\\033_Gm=0;AP8A\\033\\\\DRAWN'; "
+        "read wait; printf '\\033_Ga=d;\\033\\\\CLEARED'; read wait", NULL};
+    TerminalSize size = {.rows = 4, .cols = 30, .cell_width = 8, .cell_height = 16};
+    ShdiTerminal *terminal = shdi_terminal_open_program(directory, program, size);
+    assert(terminal);
+    wait_for_text(terminal, L"PART");
+    assert(!shdi_terminal_image(terminal));
+    assert(shdi_terminal_write(terminal, "\r", 1));
+    wait_for_text(terminal, L"DRAWN");
+    const TerminalImage *image = shdi_terminal_image(terminal);
+    assert(image && image->width == 2 && image->height == 1 && image->channels == 3);
+    assert(image->row == 1 && image->col == 2);
+    assert(!memcmp(image->pixels, (unsigned char[]){255, 0, 0, 0, 255, 0}, 6));
+    assert(shdi_terminal_write(terminal, "\r", 1));
+    wait_for_text(terminal, L"CLEARED");
+    assert(!shdi_terminal_image(terminal));
     shdi_terminal_close(terminal);
 }
 
@@ -158,6 +181,8 @@ int main(int argc, char **argv)
         terminal_shell(argv[2]);
     else if (!strcmp(argv[1], "program-exit"))
         terminal_program_exit(argv[2]);
+    else if (!strcmp(argv[1], "bitmap"))
+        terminal_bitmap(argv[2]);
     else if (!strcmp(argv[1], "tasks"))
         terminal_tasks(argv[2]);
     else

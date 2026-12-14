@@ -8,6 +8,15 @@
 typedef struct { int x, y, w, h; } Rect;
 
 typedef struct {
+    const unsigned char *pixels;
+    int width, height, channels, rotation;
+    Rect destination, clip;
+    uint64_t revision;
+} Bitmap;
+
+enum { SCREEN_BITMAPS = 4 };
+
+typedef struct {
     uint32_t fg, bg;
     unsigned attrs;
 } Ink;
@@ -23,11 +32,22 @@ typedef struct {
 
 typedef struct {
     int cols, rows, cursor_x, cursor_y;
-    bool cursor, redraw, linux_colors, raster, navigation_grid;
+    int cell_width, cell_height;
+    bool cursor, redraw, linux_colors, raster, navigation_grid, kitty;
     uint32_t console_palette[16];
     Cell *cells, *last;
+    Bitmap bitmaps[SCREEN_BITMAPS], shown[SCREEN_BITMAPS];
+    unsigned bitmap_count, shown_bitmaps;
 } Screen;
 
+bool screen_kitty_graphics(void);
+uint64_t screen_bitmap_revision(void);
+bool screen_add_bitmap(Screen *, Bitmap);
+bool screen_fit_bitmap(Screen *, Rect, Bitmap, int zoom, int *pan_x, int *pan_y);
+Rect screen_pixel_rect(const Screen *, Rect);
+Rect rect_intersection(Rect, Rect);
+uint32_t bitmap_pixel(const Bitmap *, int x, int y, uint32_t background);
+void screen_clear_bitmaps(Screen *);
 bool screen_size(Screen *, int, int);
 void screen_free(Screen *);
 void screen_fill(Screen *, Rect, Ink);
