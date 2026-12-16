@@ -55,5 +55,5 @@ settings open in Plain, including when `auto` finds either editor in `$EDITOR`.
 Assign `yhwh_terminal_font` to a font file or `yhwh_mouse=false` to disable
 mouse events. Set `yhwh_keys_directory=etc/keys` in your rc if you already
 keep executable bindings in prefix key directories. See the
-[keyboard reference](https://github.com/the-third-mountain/yhwh-shaddai/blob/master/doc/keys.md) for bindings
-and [workspace guide](https://github.com/the-third-mountain/yhwh-shaddai/blob/master/doc/tty.md) for workspace controls.
+[keyboard reference](https://github.com/new-human-shell/yhwh-shaddai/blob/master/doc/keys.md) for bindings
+and [workspace guide](https://github.com/new-human-shell/yhwh-shaddai/blob/master/doc/tty.md) for workspace controls.
